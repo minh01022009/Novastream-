@@ -157,6 +157,11 @@ impl eframe::App for NovastreamApp {
                         self.engine.config.write().touch_input_enabled = touch_on;
                     }
 
+                    let mut audio_on = cfg.audio_enabled;
+                    if draw_toggle_row(ui, "audio", IconKind::Audio, "USB Audio", &mut audio_on) {
+                        self.engine.config.write().audio_enabled = audio_on;
+                    }
+
                     let mut hw_on = cfg.low_latency_hw;
                     if draw_toggle_row(ui, "nvenc", IconKind::Bolt, "Low-Latency NVENC", &mut hw_on)
                     {
@@ -384,7 +389,7 @@ impl NovastreamApp {
             .clicked()
             {
                 if let Some(ref tray) = self.tray {
-                    tray.hide_to_tray(ctx);
+                    tray.hide_to_tray();
                 } else {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
@@ -663,6 +668,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 enum IconKind {
     Usb,
     Touch,
+    Audio,
     Bolt,
     Wind,
     Display,
@@ -687,6 +693,17 @@ fn draw_icon(p: &egui::Painter, c: Pos2, kind: IconKind, color: Color32) {
         IconKind::Touch => {
             p.circle_stroke(c, 5.5, st);
             p.circle_filled(c, 2.0, color);
+        }
+        IconKind::Audio => {
+            // Minimalist speaker + sound wave lines
+            p.line_segment([Pos2::new(c.x - 5.5, c.y - 2.2), Pos2::new(c.x - 2.5, c.y - 2.2)], st);
+            p.line_segment([Pos2::new(c.x - 2.5, c.y - 2.2), Pos2::new(c.x + 1.0, c.y - 5.2)], st);
+            p.line_segment([Pos2::new(c.x + 1.0, c.y - 5.2), Pos2::new(c.x + 1.0, c.y + 5.2)], st);
+            p.line_segment([Pos2::new(c.x + 1.0, c.y + 5.2), Pos2::new(c.x - 2.5, c.y + 2.2)], st);
+            p.line_segment([Pos2::new(c.x - 2.5, c.y + 2.2), Pos2::new(c.x - 5.5, c.y + 2.2)], st);
+            p.line_segment([Pos2::new(c.x - 5.5, c.y + 2.2), Pos2::new(c.x - 5.5, c.y - 2.2)], st);
+            p.line_segment([Pos2::new(c.x + 3.6, c.y - 2.4), Pos2::new(c.x + 3.6, c.y + 2.4)], st);
+            p.line_segment([Pos2::new(c.x + 6.0, c.y - 4.2), Pos2::new(c.x + 6.0, c.y + 4.2)], st);
         }
         IconKind::Bolt => {
             p.line_segment(

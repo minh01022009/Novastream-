@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod capture;
 mod encoder;
 mod engine;
@@ -14,9 +15,9 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Novastream")
-        .with_inner_size([326.0, 466.0])
-        .with_min_inner_size([326.0, 466.0])
-        .with_max_inner_size([326.0, 466.0])
+        .with_inner_size([326.0, 512.0])
+        .with_min_inner_size([326.0, 512.0])
+        .with_max_inner_size([326.0, 512.0])
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)

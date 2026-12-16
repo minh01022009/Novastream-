@@ -22,6 +22,10 @@ pub enum PacketType {
     /// Bidirectional: Keepalive / latency ping
     Ping = 0x03,
     Pong = 0x04,
+    /// PC -> iPhone: Low-latency PCM Int16 LE audio chunk (~10ms)
+    AudioFrame = 0x05,
+    /// PC -> iPhone: Audio format metadata (sample_rate u32 BE, channels u8, bits u8)
+    AudioConfig = 0x06,
     /// iPhone -> PC: Normalized touch/mouse input event
     InputEvent = 0x10,
     /// iPhone -> PC: Request an immediate IDR keyframe
@@ -35,6 +39,8 @@ impl PacketType {
             0x02 => Some(Self::StreamConfig),
             0x03 => Some(Self::Ping),
             0x04 => Some(Self::Pong),
+            0x05 => Some(Self::AudioFrame),
+            0x06 => Some(Self::AudioConfig),
             0x10 => Some(Self::InputEvent),
             0x11 => Some(Self::RequestKeyframe),
             _ => None,
@@ -149,5 +155,13 @@ pub fn encode_stream_config(width: u16, height: u16, fps: u16) -> [u8; 7] {
     buf[2..4].copy_from_slice(&height.to_be_bytes());
     buf[4..6].copy_from_slice(&fps.to_be_bytes());
     buf[6] = 1; // Codec 1 = H.264 Annex-B
+    buf
+}
+
+pub fn encode_audio_config(sample_rate: u32, channels: u8, bits_per_sample: u8) -> [u8; 6] {
+    let mut buf = [0u8; 6];
+    buf[0..4].copy_from_slice(&sample_rate.to_be_bytes());
+    buf[4] = channels;
+    buf[5] = bits_per_sample;
     buf
 }

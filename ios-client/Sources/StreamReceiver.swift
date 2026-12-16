@@ -21,6 +21,7 @@ final class StreamReceiver: ObservableObject {
     var onResetDecoder: (() -> Void)?
 
     private var connection: NWConnection?
+    private let audioPlayer = AudioPlayer()
     private let queue = DispatchQueue(label: "com.novastream.usb.net", qos: .userInteractive)
     private var receiveBuffer = Data()
     private var readOffset = 0
@@ -218,6 +219,7 @@ final class StreamReceiver: ObservableObject {
         let old = connection
         connection = nil
         old?.cancel()
+        audioPlayer.stop()
         resetBuffer()
         DispatchQueue.main.async {
             self.isConnected = false
@@ -322,11 +324,12 @@ final class StreamReceiver: ObservableObject {
         case 0x01: // VideoFrame (H.264 Annex-B)
             let isKeyframe = (flags & 0x01) != 0
             onVideoFrame?(payload, isKeyframe)
-        case 0x02: // StreamConfig
+        case 0x02: // StreamConfig (also fires on hot-swap between Display 1 and Extend Display 2)
             if payload.count >= 6 {
                 let w = (UInt16(payload[0]) << 8) | UInt16(payload[1])
                 let h = (UInt16(payload[2]) << 8) | UInt16(payload[3])
                 let fps = (UInt16(payload[4]) << 8) | UInt16(payload[5])
+                onResetDecoder?()
                 DispatchQueue.main.async {
                     self.streamWidth = CGFloat(max(w, 1))
                     self.streamHeight = CGFloat(max(h, 1))
@@ -335,6 +338,17 @@ final class StreamReceiver: ObservableObject {
             }
         case 0x03: // Ping -> immediately Pong back
             sendPacket(type: 0x04, flags: 0, timestamp: timestamp, payload: Data())
+        case 0x05: // AudioFrame (PCM Int16 LE)
+            audioPlayer.enqueuePCM16(payload)
+        case 0x06: // AudioConfig (sample_rate u32 BE, channels u8, bits u8)
+            if payload.count >= 6 {
+                let sr = UInt32(payload[0]) << 24 |
+                    UInt32(payload[1]) << 16 |
+                    UInt32(payload[2]) << 8 |
+                    UInt32(payload[3])
+                let ch = UInt32(payload[4])
+                audioPlayer.configure(sampleRate: Double(sr), channels: ch)
+            }
         default:
             break
         }

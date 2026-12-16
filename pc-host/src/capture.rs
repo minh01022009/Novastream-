@@ -112,16 +112,18 @@ fn utf16_slice_to_string(slice: &[u16]) -> String {
 }
 
 pub enum CaptureResult {
-    Frame {
-        bgra: Vec<u8>,
-        #[allow(dead_code)]
-        width: u32,
-        #[allow(dead_code)]
-        height: u32,
-        stride: u32,
-    },
+    /// New or cursor-updated frame is ready in `DxgiCapturer::frame_bgra()`.
+    FrameReady { stride: u32 },
     Timeout,
     AccessLost,
+}
+
+struct CursorBackup {
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    pixels: Vec<u8>,
 }
 
 pub struct DxgiCapturer {
@@ -129,8 +131,9 @@ pub struct DxgiCapturer {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
-    last_desktop_bgra: Vec<u8>,
+    desktop_bgra: Vec<u8>,
     last_stride: u32,
+    cursor_backup: Option<CursorBackup>,
     cursor_visible: bool,
     cursor_x: i32,
     cursor_y: i32,
@@ -208,8 +211,9 @@ impl DxgiCapturer {
                 context,
                 duplication,
                 staging,
-                last_desktop_bgra: Vec::new(),
+                desktop_bgra: Vec::new(),
                 last_stride: width * 4,
+                cursor_backup: None,
                 cursor_visible: false,
                 cursor_x: 0,
                 cursor_y: 0,
@@ -220,6 +224,10 @@ impl DxgiCapturer {
                 rect: display.rect,
             })
         }
+    }
+
+    pub fn frame_bgra(&self) -> &[u8] {
+        &self.desktop_bgra
     }
 
     pub fn capture_frame(&mut self, timeout_ms: u32) -> Result<CaptureResult, String> {
@@ -247,7 +255,7 @@ impl DxgiCapturer {
                     self.cursor_y = frame_info.PointerPosition.Position.y;
                 }
 
-                // 2. Fetch updated cursor bitmap when shape changes (arrow, I-beam, hand, resize...)
+                // 2. Fetch updated cursor bitmap when shape changes
                 if frame_info.PointerShapeBufferSize > 0 {
                     let needed = frame_info.PointerShapeBufferSize as usize;
                     if self.cursor_shape.len() < needed {
@@ -270,7 +278,7 @@ impl DxgiCapturer {
                 }
 
                 let desktop_updated =
-                    frame_info.LastPresentTime != 0 || self.last_desktop_bgra.is_empty();
+                    frame_info.LastPresentTime != 0 || self.desktop_bgra.is_empty();
                 let mouse_updated =
                     frame_info.LastMouseUpdateTime != 0 || frame_info.PointerShapeBufferSize > 0;
 
@@ -279,6 +287,9 @@ impl DxgiCapturer {
                 }
 
                 if desktop_updated {
+                    // Fresh desktop frame overwrites the entire buffer; old cursor patch no longer applies
+                    self.cursor_backup = None;
+
                     let res = resource.ok_or("Null desktop resource")?;
                     let tex: ID3D11Texture2D = res
                         .cast()
@@ -294,27 +305,27 @@ impl DxgiCapturer {
                     let row_pitch = mapped.RowPitch as usize;
                     let total_bytes = row_pitch * self.height as usize;
                     let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
-                    self.last_desktop_bgra.clear();
-                    self.last_desktop_bgra.extend_from_slice(src);
+                    if self.desktop_bgra.len() != total_bytes {
+                        self.desktop_bgra.resize(total_bytes, 0);
+                    }
+                    self.desktop_bgra.copy_from_slice(src);
                     self.last_stride = mapped.RowPitch;
 
                     self.context.Unmap(&self.staging, 0);
+                } else {
+                    // Only cursor moved: restore tiny 32x32 patch (~4KB) instead of cloning 8.3MB!
+                    self.restore_cursor_backup();
                 }
 
-                if self.last_desktop_bgra.is_empty() {
+                if self.desktop_bgra.is_empty() {
                     return Ok(CaptureResult::Timeout);
                 }
 
-                // Clone cached desktop frame and composite live hardware cursor on top
-                let mut bgra = self.last_desktop_bgra.clone();
                 if self.cursor_visible && !self.cursor_shape.is_empty() {
-                    self.composite_cursor(&mut bgra, self.last_stride as usize);
+                    self.save_and_composite_cursor();
                 }
 
-                Ok(CaptureResult::Frame {
-                    bgra,
-                    width: self.width,
-                    height: self.height,
+                Ok(CaptureResult::FrameReady {
                     stride: self.last_stride,
                 })
             })();
@@ -324,8 +335,26 @@ impl DxgiCapturer {
         }
     }
 
-    /// Composite Windows hardware cursor (Color, Masked Color, or Monochrome AND/XOR) onto BGRA frame.
-    fn composite_cursor(&self, dst: &mut [u8], dst_stride: usize) {
+    fn restore_cursor_backup(&mut self) {
+        if let Some(backup) = self.cursor_backup.take() {
+            let stride = self.last_stride as usize;
+            let row_bytes = backup.w * 4;
+            for row in 0..backup.h {
+                let dy = (backup.y + row as i32) as usize;
+                let dx = backup.x as usize;
+                let dst_off = dy * stride + dx * 4;
+                let src_off = row * row_bytes;
+                if dst_off + row_bytes <= self.desktop_bgra.len()
+                    && src_off + row_bytes <= backup.pixels.len()
+                {
+                    self.desktop_bgra[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&backup.pixels[src_off..src_off + row_bytes]);
+                }
+            }
+        }
+    }
+
+    fn save_and_composite_cursor(&mut self) {
         let shape_type = self.cursor_info.Type;
         let cw = self.cursor_info.Width as i32;
         let mut ch = self.cursor_info.Height as i32;
@@ -336,12 +365,41 @@ impl DxgiCapturer {
 
         let is_mono = shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
         if is_mono {
-            // Monochrome cursor contains AND mask in top half and XOR mask in bottom half
             ch /= 2;
         }
 
         let fw = self.width as i32;
         let fh = self.height as i32;
+        let dst_stride = self.last_stride as usize;
+
+        // Save exact clipped rectangle under cursor (typically <= 4-16 KB)
+        let x0 = self.cursor_x.clamp(0, fw);
+        let y0 = self.cursor_y.clamp(0, fh);
+        let x1 = (self.cursor_x + cw).clamp(0, fw);
+        let y1 = (self.cursor_y + ch).clamp(0, fh);
+        if x1 > x0 && y1 > y0 {
+            let bw = (x1 - x0) as usize;
+            let bh = (y1 - y0) as usize;
+            let row_bytes = bw * 4;
+            let mut pixels = vec![0u8; row_bytes * bh];
+            for row in 0..bh {
+                let src_off = (y0 as usize + row) * dst_stride + (x0 as usize) * 4;
+                let dst_off = row * row_bytes;
+                if src_off + row_bytes <= self.desktop_bgra.len() {
+                    pixels[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&self.desktop_bgra[src_off..src_off + row_bytes]);
+                }
+            }
+            self.cursor_backup = Some(CursorBackup {
+                x: x0,
+                y: y0,
+                w: bw,
+                h: bh,
+                pixels,
+            });
+        }
+
+        let dst = &mut self.desktop_bgra;
 
         for sy in 0..ch {
             let dy = self.cursor_y + sy;
@@ -369,24 +427,21 @@ impl DxgiCapturer {
                     let xor_bit = (self.cursor_shape[xor_idx] & mask) != 0;
                     match (and_bit, xor_bit) {
                         (false, false) => {
-                            // Solid black
                             dst[dst_idx] = 0;
                             dst[dst_idx + 1] = 0;
                             dst[dst_idx + 2] = 0;
                         }
                         (false, true) => {
-                            // Solid white
                             dst[dst_idx] = 255;
                             dst[dst_idx + 1] = 255;
                             dst[dst_idx + 2] = 255;
                         }
                         (true, true) => {
-                            // Invert destination pixel (I-beam visibility on dark/light backgrounds)
                             dst[dst_idx] = 255 - dst[dst_idx];
                             dst[dst_idx + 1] = 255 - dst[dst_idx + 1];
                             dst[dst_idx + 2] = 255 - dst[dst_idx + 2];
                         }
-                        (true, false) => {} // Transparent
+                        (true, false) => {}
                     }
                 } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
                     let src_idx = (sy as usize) * pitch + (sx as usize) * 4;
@@ -422,6 +477,49 @@ impl DxgiCapturer {
                         dst[dst_idx + 1] = sg;
                         dst[dst_idx + 2] = sr;
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_enumerate_and_open_all_displays() {
+        let displays = enumerate_displays();
+        println!("Found {} display(s):", displays.len());
+        for d in &displays {
+            println!(
+                "  [{}] name={} adapter=[{}] {} output={} rect=({},{},{}x{}) primary={}",
+                d.id,
+                d.name,
+                d.adapter_index,
+                d.adapter_name,
+                d.output_index,
+                d.rect.left,
+                d.rect.top,
+                d.rect.width,
+                d.rect.height,
+                d.is_primary
+            );
+            match DxgiCapturer::new(d) {
+                Ok(mut cap) => {
+                    let res = cap.capture_frame(50);
+                    println!(
+                        "    -> DxgiCapturer::new OK, capture_frame={:?}",
+                        res.as_ref().map(|r| match r {
+                            CaptureResult::FrameReady { stride } =>
+                                format!("FrameReady(stride={})", stride),
+                            CaptureResult::Timeout => "Timeout".into(),
+                            CaptureResult::AccessLost => "AccessLost".into(),
+                        })
+                    );
+                }
+                Err(e) => {
+                    println!("    -> DxgiCapturer::new FAILED: {}", e);
                 }
             }
         }

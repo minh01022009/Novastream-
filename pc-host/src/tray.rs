@@ -1,11 +1,15 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::core::w;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE,
+    SW_RESTORE, SW_SHOW, WM_CLOSE,
+};
 
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/novastream.png");
 
@@ -24,9 +28,55 @@ pub fn load_egui_icon() -> Option<egui::IconData> {
     })
 }
 
+fn find_novastream_hwnd() -> Option<HWND> {
+    unsafe {
+        let hwnd = FindWindowW(None, w!("Novastream")).ok()?;
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd)
+        }
+    }
+}
+
+/// Directly use Win32 ShowWindow so restoring from hidden tray ALWAYS works even while eframe is idle.
+fn show_window_win32(ctx: &egui::Context) {
+    if let Some(hwnd) = find_novastream_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+fn hide_window_win32() {
+    if let Some(hwnd) = find_novastream_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn toggle_window_win32(ctx: &egui::Context) {
+    if let Some(hwnd) = find_novastream_hwnd() {
+        let is_vis = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if is_vis {
+            hide_window_win32();
+        } else {
+            show_window_win32(ctx);
+        }
+    } else {
+        show_window_win32(ctx);
+    }
+}
+
 pub struct TrayController {
     _tray: TrayIcon,
-    pub visible: Arc<AtomicBool>,
 }
 
 impl TrayController {
@@ -49,9 +99,6 @@ impl TrayController {
             .build()
             .ok()?;
 
-        let visible = Arc::new(AtomicBool::new(true));
-        let vis_clone = Arc::clone(&visible);
-
         thread::spawn(move || {
             let tray_rx = TrayIconEvent::receiver();
             let menu_rx = MenuEvent::receiver();
@@ -66,16 +113,21 @@ impl TrayController {
                         ..
                     } = ev
                     {
-                        toggle_window(&ctx, &vis_clone);
+                        toggle_window_win32(&ctx);
                     }
                 }
 
                 while let Ok(ev) = menu_rx.try_recv() {
                     handled = true;
                     if ev.id == show_id {
-                        toggle_window(&ctx, &vis_clone);
+                        toggle_window_win32(&ctx);
                     } else if ev.id == quit_id {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        if let Some(hwnd) = find_novastream_hwnd() {
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_SHOW);
+                                let _ = PostMessageW(hwnd, WM_CLOSE, None, None);
+                            }
+                        }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         ctx.request_repaint();
                         return;
@@ -83,33 +135,15 @@ impl TrayController {
                 }
 
                 if !handled {
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(35));
                 }
             }
         });
 
-        Some(Self {
-            _tray: tray,
-            visible,
-        })
+        Some(Self { _tray: tray })
     }
 
-    pub fn hide_to_tray(&self, ctx: &egui::Context) {
-        self.visible.store(false, Ordering::Relaxed);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-    }
-}
-
-fn toggle_window(ctx: &egui::Context, visible: &Arc<AtomicBool>) {
-    let currently_visible = visible.load(Ordering::Relaxed);
-    if currently_visible {
-        visible.store(false, Ordering::Relaxed);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-    } else {
-        visible.store(true, Ordering::Relaxed);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        ctx.request_repaint();
+    pub fn hide_to_tray(&self) {
+        hide_window_win32();
     }
 }
