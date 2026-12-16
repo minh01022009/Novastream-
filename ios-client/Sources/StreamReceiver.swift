@@ -70,6 +70,26 @@ final class StreamReceiver: ObservableObject {
         var remaining = candidates.count
         var probes: [NWConnection] = []
 
+        let finishFailure = {
+            for c in probes { c.cancel() }
+            DispatchQueue.main.async {
+                self.isScanning = false
+                self.statusText = "PC Host not running (start Novastream on PC)"
+            }
+        }
+
+        // Hard 3.5s scan timeout so UI can NEVER hang on "Connecting USB..."
+        queue.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            guard let self else { return }
+            lock.lock()
+            let stillSearching = !found
+            if stillSearching { found = true }
+            lock.unlock()
+            if stillSearching {
+                finishFailure()
+            }
+        }
+
         for ip in candidates {
             let probe = NWConnection(
                 host: NWEndpoint.Host(ip),
@@ -99,16 +119,15 @@ final class StreamReceiver: ObservableObject {
                     } else {
                         probe.cancel()
                     }
-                case .failed, .cancelled:
+                case .waiting, .failed, .cancelled:
+                    probe.cancel()
                     lock.lock()
                     remaining -= 1
                     let allDone = remaining <= 0 && !found
+                    if allDone { found = true }
                     lock.unlock()
                     if allDone {
-                        DispatchQueue.main.async {
-                            self.isScanning = false
-                            self.statusText = "No PC found on USB"
-                        }
+                        finishFailure()
                     }
                 default:
                     break
@@ -170,6 +189,12 @@ final class StreamReceiver: ObservableObject {
                 }
                 self.requestKeyframe()
                 self.readLoop(for: conn)
+            case .waiting(let err):
+                DispatchQueue.main.async {
+                    self.isConnected = false
+                    self.statusText = "Cannot reach PC (\(err.localizedDescription))"
+                }
+                self.disconnect()
             case .failed:
                 DispatchQueue.main.async {
                     self.isConnected = false
