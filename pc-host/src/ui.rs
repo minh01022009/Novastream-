@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 use crate::engine::{ConnectionState, QualityPreset, StreamEngine};
+use crate::tray::TrayController;
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
@@ -40,6 +41,7 @@ const STATUS_AMBER: Color32 = Color32::from_rgb(161, 161, 170);
 
 pub struct NovastreamApp {
     engine: StreamEngine,
+    tray: Option<TrayController>,
     toast_text: Option<(String, Instant)>,
     start_time: Instant,
 }
@@ -54,8 +56,11 @@ impl NovastreamApp {
         visuals.window_stroke = Stroke::NONE;
         cc.egui_ctx.set_visuals(visuals);
 
+        let tray = TrayController::new(cc.egui_ctx.clone());
+
         Self {
             engine: StreamEngine::new(),
+            tray,
             toast_text: None,
             start_time: Instant::now(),
         }
@@ -321,7 +326,7 @@ impl NovastreamApp {
         cfg: &crate::engine::HostConfig,
     ) {
         let total_w = ui.available_width();
-        let btn_w = total_w / 4.0;
+        let btn_w = total_w / 5.0;
         let btn_h = 34.0;
 
         ui.horizontal(|ui| {
@@ -368,6 +373,21 @@ impl NovastreamApp {
             {
                 self.engine.refresh_devices();
                 self.show_toast("Refreshed Devices");
+            }
+
+            if draw_footer_icon_btn(
+                ui,
+                Vec2::new(btn_w, btn_h),
+                IconKind::TrayMinimize,
+                "Minimize to System Tray",
+            )
+            .clicked()
+            {
+                if let Some(ref tray) = self.tray {
+                    tray.hide_to_tray(ctx);
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
             }
 
             if draw_footer_icon_btn(
@@ -649,6 +669,7 @@ enum IconKind {
     MonitorPlus,
     Copy,
     Refresh,
+    TrayMinimize,
     Close,
 }
 
@@ -732,6 +753,13 @@ fn draw_icon(p: &egui::Painter, c: Pos2, kind: IconKind, color: Color32) {
             let tip = Pos2::new(c.x + start_ang.cos() * r, c.y + start_ang.sin() * r);
             p.line_segment([tip, Pos2::new(tip.x - 3.2, tip.y - 0.8)], st);
             p.line_segment([tip, Pos2::new(tip.x - 0.6, tip.y - 3.4)], st);
+        }
+        IconKind::TrayMinimize => {
+            // Downward arrow into tray bar (clean minimalist minimize-to-tray icon)
+            p.line_segment([Pos2::new(c.x, c.y - 5.2), Pos2::new(c.x, c.y + 1.5)], st);
+            p.line_segment([Pos2::new(c.x - 3.0, c.y - 1.4), Pos2::new(c.x, c.y + 1.8)], st);
+            p.line_segment([Pos2::new(c.x + 3.0, c.y - 1.4), Pos2::new(c.x, c.y + 1.8)], st);
+            p.line_segment([Pos2::new(c.x - 5.2, c.y + 4.8), Pos2::new(c.x + 5.2, c.y + 4.8)], st);
         }
         IconKind::Close => {
             p.line_segment([Pos2::new(c.x - 4.5, c.y - 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)], st);
