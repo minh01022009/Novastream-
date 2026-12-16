@@ -9,7 +9,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +129,13 @@ pub struct DxgiCapturer {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    last_desktop_bgra: Vec<u8>,
+    last_stride: u32,
+    cursor_visible: bool,
+    cursor_x: i32,
+    cursor_y: i32,
+    cursor_shape: Vec<u8>,
+    cursor_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     pub width: u32,
     pub height: u32,
     pub rect: DisplayRect,
@@ -199,6 +208,13 @@ impl DxgiCapturer {
                 context,
                 duplication,
                 staging,
+                last_desktop_bgra: Vec::new(),
+                last_stride: width * 4,
+                cursor_visible: false,
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_shape: Vec::new(),
+                cursor_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO::default(),
                 width,
                 height,
                 rect: display.rect,
@@ -224,35 +240,190 @@ impl DxgiCapturer {
             }
 
             let tex_result = (|| -> Result<CaptureResult, String> {
-                let res = resource.ok_or("Null desktop resource")?;
-                let tex: ID3D11Texture2D = res
-                    .cast()
-                    .map_err(|e| format!("Cast desktop texture failed: {e}"))?;
+                // 1. Update hardware cursor visibility & position
+                if frame_info.LastMouseUpdateTime != 0 {
+                    self.cursor_visible = frame_info.PointerPosition.Visible.as_bool();
+                    self.cursor_x = frame_info.PointerPosition.Position.x;
+                    self.cursor_y = frame_info.PointerPosition.Position.y;
+                }
 
-                self.context.CopyResource(&self.staging, &tex);
+                // 2. Fetch updated cursor bitmap when shape changes (arrow, I-beam, hand, resize...)
+                if frame_info.PointerShapeBufferSize > 0 {
+                    let needed = frame_info.PointerShapeBufferSize as usize;
+                    if self.cursor_shape.len() < needed {
+                        self.cursor_shape.resize(needed, 0);
+                    }
+                    let mut req_size = 0u32;
+                    let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                    if self
+                        .duplication
+                        .GetFramePointerShape(
+                            frame_info.PointerShapeBufferSize,
+                            self.cursor_shape.as_mut_ptr() as *mut _,
+                            &mut req_size,
+                            &mut shape_info,
+                        )
+                        .is_ok()
+                    {
+                        self.cursor_info = shape_info;
+                    }
+                }
 
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|e| format!("Map staging texture failed: {e}"))?;
+                let desktop_updated =
+                    frame_info.LastPresentTime != 0 || self.last_desktop_bgra.is_empty();
+                let mouse_updated =
+                    frame_info.LastMouseUpdateTime != 0 || frame_info.PointerShapeBufferSize > 0;
 
-                let row_pitch = mapped.RowPitch as usize;
-                let total_bytes = row_pitch * self.height as usize;
-                let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
-                let bgra = src.to_vec();
+                if !desktop_updated && !mouse_updated {
+                    return Ok(CaptureResult::Timeout);
+                }
 
-                self.context.Unmap(&self.staging, 0);
+                if desktop_updated {
+                    let res = resource.ok_or("Null desktop resource")?;
+                    let tex: ID3D11Texture2D = res
+                        .cast()
+                        .map_err(|e| format!("Cast desktop texture failed: {e}"))?;
+
+                    self.context.CopyResource(&self.staging, &tex);
+
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    self.context
+                        .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(|e| format!("Map staging texture failed: {e}"))?;
+
+                    let row_pitch = mapped.RowPitch as usize;
+                    let total_bytes = row_pitch * self.height as usize;
+                    let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
+                    self.last_desktop_bgra.clear();
+                    self.last_desktop_bgra.extend_from_slice(src);
+                    self.last_stride = mapped.RowPitch;
+
+                    self.context.Unmap(&self.staging, 0);
+                }
+
+                if self.last_desktop_bgra.is_empty() {
+                    return Ok(CaptureResult::Timeout);
+                }
+
+                // Clone cached desktop frame and composite live hardware cursor on top
+                let mut bgra = self.last_desktop_bgra.clone();
+                if self.cursor_visible && !self.cursor_shape.is_empty() {
+                    self.composite_cursor(&mut bgra, self.last_stride as usize);
+                }
 
                 Ok(CaptureResult::Frame {
                     bgra,
                     width: self.width,
                     height: self.height,
-                    stride: mapped.RowPitch,
+                    stride: self.last_stride,
                 })
             })();
 
             let _ = self.duplication.ReleaseFrame();
             tex_result
+        }
+    }
+
+    /// Composite Windows hardware cursor (Color, Masked Color, or Monochrome AND/XOR) onto BGRA frame.
+    fn composite_cursor(&self, dst: &mut [u8], dst_stride: usize) {
+        let shape_type = self.cursor_info.Type;
+        let cw = self.cursor_info.Width as i32;
+        let mut ch = self.cursor_info.Height as i32;
+        let pitch = self.cursor_info.Pitch as usize;
+        if cw <= 0 || ch <= 0 || pitch == 0 {
+            return;
+        }
+
+        let is_mono = shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
+        if is_mono {
+            // Monochrome cursor contains AND mask in top half and XOR mask in bottom half
+            ch /= 2;
+        }
+
+        let fw = self.width as i32;
+        let fh = self.height as i32;
+
+        for sy in 0..ch {
+            let dy = self.cursor_y + sy;
+            if dy < 0 || dy >= fh {
+                continue;
+            }
+            for sx in 0..cw {
+                let dx = self.cursor_x + sx;
+                if dx < 0 || dx >= fw {
+                    continue;
+                }
+                let dst_idx = (dy as usize) * dst_stride + (dx as usize) * 4;
+                if dst_idx + 3 >= dst.len() {
+                    continue;
+                }
+
+                if is_mono {
+                    let byte_idx = (sy as usize) * pitch + (sx as usize) / 8;
+                    let xor_idx = ((sy + ch) as usize) * pitch + (sx as usize) / 8;
+                    if xor_idx >= self.cursor_shape.len() {
+                        continue;
+                    }
+                    let mask = 0x80u8 >> ((sx as usize) & 7);
+                    let and_bit = (self.cursor_shape[byte_idx] & mask) != 0;
+                    let xor_bit = (self.cursor_shape[xor_idx] & mask) != 0;
+                    match (and_bit, xor_bit) {
+                        (false, false) => {
+                            // Solid black
+                            dst[dst_idx] = 0;
+                            dst[dst_idx + 1] = 0;
+                            dst[dst_idx + 2] = 0;
+                        }
+                        (false, true) => {
+                            // Solid white
+                            dst[dst_idx] = 255;
+                            dst[dst_idx + 1] = 255;
+                            dst[dst_idx + 2] = 255;
+                        }
+                        (true, true) => {
+                            // Invert destination pixel (I-beam visibility on dark/light backgrounds)
+                            dst[dst_idx] = 255 - dst[dst_idx];
+                            dst[dst_idx + 1] = 255 - dst[dst_idx + 1];
+                            dst[dst_idx + 2] = 255 - dst[dst_idx + 2];
+                        }
+                        (true, false) => {} // Transparent
+                    }
+                } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+                    let src_idx = (sy as usize) * pitch + (sx as usize) * 4;
+                    if src_idx + 3 >= self.cursor_shape.len() {
+                        continue;
+                    }
+                    let sb = self.cursor_shape[src_idx] as u32;
+                    let sg = self.cursor_shape[src_idx + 1] as u32;
+                    let sr = self.cursor_shape[src_idx + 2] as u32;
+                    let sa = self.cursor_shape[src_idx + 3] as u32;
+                    if sa == 0 {
+                        continue;
+                    }
+                    let inv_a = 255 - sa;
+                    dst[dst_idx] = ((sb * sa + dst[dst_idx] as u32 * inv_a) / 255) as u8;
+                    dst[dst_idx + 1] = ((sg * sa + dst[dst_idx + 1] as u32 * inv_a) / 255) as u8;
+                    dst[dst_idx + 2] = ((sr * sa + dst[dst_idx + 2] as u32 * inv_a) / 255) as u8;
+                } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+                    let src_idx = (sy as usize) * pitch + (sx as usize) * 4;
+                    if src_idx + 3 >= self.cursor_shape.len() {
+                        continue;
+                    }
+                    let sb = self.cursor_shape[src_idx];
+                    let sg = self.cursor_shape[src_idx + 1];
+                    let sr = self.cursor_shape[src_idx + 2];
+                    let mask = self.cursor_shape[src_idx + 3];
+                    if mask != 0 {
+                        dst[dst_idx] ^= sb;
+                        dst[dst_idx + 1] ^= sg;
+                        dst[dst_idx + 2] ^= sr;
+                    } else {
+                        dst[dst_idx] = sb;
+                        dst[dst_idx + 1] = sg;
+                        dst[dst_idx + 2] = sr;
+                    }
+                }
+            }
         }
     }
 }
