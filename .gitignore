@@ -1,0 +1,6 @@
+/target
+pc-host/target
+.DS_Store
+*.ipa
+*.xcodeproj
+ios-client/build
