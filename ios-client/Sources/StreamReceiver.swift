@@ -23,53 +23,81 @@ final class StreamReceiver: ObservableObject {
     private var connection: NWConnection?
     private let queue = DispatchQueue(label: "com.novastream.usb.net", qos: .userInteractive)
     private var receiveBuffer = Data()
+    private var readOffset = 0
 
     private let headerSize = 16
     private let magic0: UInt8 = 0x4E // 'N'
     private let magic1: UInt8 = 0x53 // 'S'
 
+    private func makeLowLatencyParams(timeoutSec: Int? = nil) -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 5
+        if let timeoutSec {
+            tcp.connectionTimeout = timeoutSec
+        }
+        return NWParameters(tls: nil, tcp: tcp)
+    }
+
     /// Auto-discover PC Host across iPhone USB Tethering subnet (172.20.10.2 .. 172.20.10.6)
-    func autoScanAndConnect(port: UInt16 = 9840, onFoundIP: @escaping (String) -> Void) {
+    /// Reuses the winning socket directly so there is zero reconnect flicker.
+    func autoScanAndConnect(preferredIP: String? = nil, port: UInt16 = 9840, onFoundIP: @escaping (String) -> Void) {
         guard !isConnected else { return }
         DispatchQueue.main.async {
             self.isScanning = true
-            self.statusText = "Scanning USB cable..."
+            self.statusText = "Finding PC over USB..."
         }
 
-        let candidates = (2...6).map { "172.20.10.\($0)" }
-        let lock = NSLock()
-        var found = false
-        var remaining = candidates.count
-        var probeConns: [NWConnection] = []
+        var candidates: [String] = []
+        if let pref = preferredIP?.trimmingCharacters(in: .whitespacesAndNewlines), !pref.isEmpty {
+            candidates.append(pref)
+        }
+        for lastOctet in 2...6 {
+            let ip = "172.20.10.\(lastOctet)"
+            if !candidates.contains(ip) {
+                candidates.append(ip)
+            }
+        }
 
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             DispatchQueue.main.async { self.isScanning = false }
             return
         }
 
+        let lock = NSLock()
+        var found = false
+        var remaining = candidates.count
+        var probes: [NWConnection] = []
+
         for ip in candidates {
-            let tcp = NWProtocolTCP.Options()
-            tcp.connectionTimeout = 2
-            let probe = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: NWParameters(tls: nil, tcp: tcp))
-            probeConns.append(probe)
+            let probe = NWConnection(
+                host: NWEndpoint.Host(ip),
+                port: nwPort,
+                using: makeLowLatencyParams(timeoutSec: 2)
+            )
+            probes.append(probe)
 
             probe.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
                 case .ready:
                     lock.lock()
-                    let shouldConnect = !found
-                    if shouldConnect { found = true }
+                    let won = !found
+                    if won { found = true }
                     lock.unlock()
 
-                    probe.cancel()
-                    if shouldConnect {
-                        for c in probeConns { c.cancel() }
+                    if won {
+                        for other in probes where other !== probe {
+                            other.cancel()
+                        }
                         DispatchQueue.main.async {
                             self.isScanning = false
                             onFoundIP(ip)
-                            self.connect(host: ip, port: port)
                         }
+                        self.adoptReadyConnection(probe, hostLabel: ip)
+                    } else {
+                        probe.cancel()
                     }
                 case .failed, .cancelled:
                     lock.lock()
@@ -94,60 +122,87 @@ final class StreamReceiver: ObservableObject {
         disconnect()
         onResetDecoder?()
 
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
-        tcpOptions.enableFastOpen = true
-        let params = NWParameters(tls: nil, tcp: tcpOptions)
-
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             DispatchQueue.main.async { self.statusText = "Invalid port" }
             return
         }
 
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        let conn = NWConnection(
+            host: NWEndpoint.Host(host),
+            port: nwPort,
+            using: makeLowLatencyParams(timeoutSec: 4)
+        )
         self.connection = conn
-        self.receiveBuffer.removeAll(keepingCapacity: true)
+        resetBuffer()
 
         DispatchQueue.main.async {
-            self.statusText = "Connecting \(host):\(port)..."
+            self.statusText = "Connecting \(host)..."
         }
 
+        attachActiveHandlers(conn, hostLabel: host)
+        conn.start(queue: queue)
+    }
+
+    private func adoptReadyConnection(_ conn: NWConnection, hostLabel: String) {
+        connection?.cancel()
+        connection = conn
+        onResetDecoder?()
+        resetBuffer()
+
+        attachActiveHandlers(conn, hostLabel: hostLabel)
+        DispatchQueue.main.async {
+            self.isConnected = true
+            self.statusText = "Connected · \(hostLabel)"
+        }
+        requestKeyframe()
+        readLoop(for: conn)
+    }
+
+    private func attachActiveHandlers(_ conn: NWConnection, hostLabel: String) {
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
+            guard self.connection === conn else { return }
             switch state {
             case .ready:
                 DispatchQueue.main.async {
                     self.isConnected = true
-                    self.statusText = "USB Connected"
+                    self.statusText = "Connected · \(hostLabel)"
                 }
                 self.requestKeyframe()
-                self.readLoop()
-            case .failed(let err):
+                self.readLoop(for: conn)
+            case .failed:
                 DispatchQueue.main.async {
                     self.isConnected = false
-                    self.statusText = "Error: \(err.localizedDescription)"
+                    self.statusText = "USB link lost"
                 }
                 self.disconnect()
             case .cancelled:
                 DispatchQueue.main.async {
                     self.isConnected = false
-                    self.statusText = "Disconnected"
+                    if self.statusText.hasPrefix("Connected") {
+                        self.statusText = "Ready for USB"
+                    }
                 }
             default:
                 break
             }
         }
-
-        conn.start(queue: queue)
     }
 
     func disconnect() {
-        connection?.cancel()
+        let old = connection
         connection = nil
-        receiveBuffer.removeAll(keepingCapacity: false)
+        old?.cancel()
+        resetBuffer()
         DispatchQueue.main.async {
             self.isConnected = false
+            self.isScanning = false
         }
+    }
+
+    private func resetBuffer() {
+        receiveBuffer.removeAll(keepingCapacity: true)
+        readOffset = 0
     }
 
     func requestKeyframe() {
@@ -180,9 +235,9 @@ final class StreamReceiver: ObservableObject {
         conn.send(content: packet, completion: .contentProcessed { _ in })
     }
 
-    private func readLoop() {
-        connection?.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+    private func readLoop(for conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 512 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self, self.connection === conn else { return }
             if let data, !data.isEmpty {
                 self.receiveBuffer.append(data)
                 self.drainPackets()
@@ -191,46 +246,49 @@ final class StreamReceiver: ObservableObject {
                 self.disconnect()
                 return
             }
-            self.readLoop()
+            self.readLoop(for: conn)
         }
     }
 
     private func drainPackets() {
-        while receiveBuffer.count >= headerSize {
-            let b0 = receiveBuffer[receiveBuffer.startIndex]
-            let b1 = receiveBuffer[receiveBuffer.startIndex + 1]
-            if b0 != magic0 || b1 != magic1 {
-                receiveBuffer.removeFirst()
+        while receiveBuffer.count - readOffset >= headerSize {
+            let base = receiveBuffer.startIndex + readOffset
+            if receiveBuffer[base] != magic0 || receiveBuffer[base + 1] != magic1 {
+                readOffset += 1
                 continue
             }
 
-            let pktType = receiveBuffer[receiveBuffer.startIndex + 2]
-            let flags = receiveBuffer[receiveBuffer.startIndex + 3]
+            let pktType = receiveBuffer[base + 2]
+            let flags = receiveBuffer[base + 3]
 
-            let lenStart = receiveBuffer.startIndex + 4
             let payloadLen = Int(
-                UInt32(receiveBuffer[lenStart]) << 24 |
-                UInt32(receiveBuffer[lenStart + 1]) << 16 |
-                UInt32(receiveBuffer[lenStart + 2]) << 8 |
-                UInt32(receiveBuffer[lenStart + 3])
+                UInt32(receiveBuffer[base + 4]) << 24 |
+                UInt32(receiveBuffer[base + 5]) << 16 |
+                UInt32(receiveBuffer[base + 6]) << 8 |
+                UInt32(receiveBuffer[base + 7])
             )
 
             let totalNeeded = headerSize + payloadLen
-            if receiveBuffer.count < totalNeeded {
+            if receiveBuffer.count - readOffset < totalNeeded {
                 break
             }
 
-            let tsStart = receiveBuffer.startIndex + 8
             var ts: UInt64 = 0
             for i in 0..<8 {
-                ts = (ts << 8) | UInt64(receiveBuffer[tsStart + i])
+                ts = (ts << 8) | UInt64(receiveBuffer[base + 8 + i])
             }
 
-            let payloadStart = receiveBuffer.startIndex + headerSize
+            let payloadStart = base + headerSize
             let payload = receiveBuffer.subdata(in: payloadStart..<(payloadStart + payloadLen))
-            receiveBuffer.removeSubrange(receiveBuffer.startIndex..<(receiveBuffer.startIndex + totalNeeded))
+            readOffset += totalNeeded
 
             handlePacket(type: pktType, flags: flags, timestamp: ts, payload: payload)
+        }
+
+        // Compact consumed prefix periodically without excessive reallocation
+        if readOffset > 0 && (readOffset == receiveBuffer.count || readOffset > 256 * 1024) {
+            receiveBuffer.removeFirst(readOffset)
+            readOffset = 0
         }
     }
 
@@ -250,7 +308,7 @@ final class StreamReceiver: ObservableObject {
                     self.streamResolution = "\(w)×\(h) · \(fps)Hz"
                 }
             }
-        case 0x03: // Ping -> immediately Pong back for USB RTT measurement
+        case 0x03: // Ping -> immediately Pong back
             sendPacket(type: 0x04, flags: 0, timestamp: timestamp, payload: Data())
         default:
             break

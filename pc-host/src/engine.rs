@@ -1,5 +1,5 @@
-use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,8 +13,8 @@ use crate::protocol::{
     encode_stream_config, PacketType, TouchInputPacket, DEFAULT_PORT, FLAG_KEYFRAME,
 };
 use crate::usb_net::{
-    bind_usb_listener, configure_low_latency_stream, detect_iphone_usb_adapter, send_packet,
-    try_read_packet, UsbAdapterInfo,
+    bind_usb_listener, configure_low_latency_stream, detect_iphone_usb_adapter,
+    read_packet_blocking, send_packet, UsbAdapterInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +366,51 @@ fn run_streaming_session(
     }
 
     reconfigure_flag.store(false, Ordering::Relaxed);
+
+    // Spawn dedicated blocking reader thread so incoming touch/pong packets never corrupt framing
+    let reader_alive = Arc::new(AtomicBool::new(true));
+    let keyframe_requested = Arc::new(AtomicBool::new(false));
+    let pending_pong_ts = Arc::new(AtomicU64::new(u64::MAX));
+
+    let reader_handle = if let Ok(mut read_stream) = stream.try_clone() {
+        let reader_alive_c = Arc::clone(&reader_alive);
+        let keyframe_req_c = Arc::clone(&keyframe_requested);
+        let pending_pong_c = Arc::clone(&pending_pong_ts);
+        let config_c = Arc::clone(config);
+        let telemetry_c = Arc::clone(telemetry);
+        let display_rect = capturer.rect;
+        Some(thread::spawn(move || {
+            while let Ok((hdr, payload)) = read_packet_blocking(&mut read_stream) {
+                match hdr.packet_type {
+                    PacketType::InputEvent => {
+                        if config_c.read().touch_input_enabled {
+                            if let Some(touch) = TouchInputPacket::decode(&payload) {
+                                inject_touch_input(&touch, display_rect);
+                            }
+                        }
+                    }
+                    PacketType::RequestKeyframe => {
+                        keyframe_req_c.store(true, Ordering::Relaxed);
+                    }
+                    PacketType::Ping => {
+                        pending_pong_c.store(hdr.timestamp_us, Ordering::Relaxed);
+                    }
+                    PacketType::Pong => {
+                        let now_us = start_instant.elapsed().as_micros() as u64;
+                        if now_us >= hdr.timestamp_us {
+                            let rtt_ms = (now_us - hdr.timestamp_us) as f32 / 1000.0;
+                            telemetry_c.write().rtt_ms = rtt_ms;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            reader_alive_c.store(false, Ordering::Relaxed);
+        }))
+    } else {
+        None
+    };
+
     let mut frames_in_window = 0u32;
     let mut bytes_in_window = 0u64;
     let mut stat_window = Instant::now();
@@ -376,44 +421,26 @@ fn run_streaming_session(
     while !shutdown_flag.load(Ordering::Relaxed)
         && streaming_wanted.load(Ordering::Relaxed)
         && !reconfigure_flag.load(Ordering::Relaxed)
+        && reader_alive.load(Ordering::Relaxed)
     {
-        // 1. Poll incoming touch / control packets from iPhone (non-blocking)
-        for _ in 0..8 {
-            match try_read_packet(stream) {
-                Ok(Some((hdr, payload))) => match hdr.packet_type {
-                    PacketType::InputEvent => {
-                        if config.read().touch_input_enabled {
-                            if let Some(touch) = TouchInputPacket::decode(&payload) {
-                                inject_touch_input(&touch, capturer.rect);
-                            }
-                        }
-                    }
-                    PacketType::RequestKeyframe => {
-                        encoder.force_keyframe();
-                    }
-                    PacketType::Ping => {
-                        let _ = send_packet(stream, PacketType::Pong, 0, hdr.timestamp_us, &[]);
-                    }
-                    PacketType::Pong => {
-                        let now_us = start_instant.elapsed().as_micros() as u64;
-                        if now_us >= hdr.timestamp_us {
-                            let rtt_ms = (now_us - hdr.timestamp_us) as f32 / 1000.0;
-                            telemetry.write().rtt_ms = rtt_ms;
-                        }
-                    }
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(_) => return,
+        // Reply to any Ping from iPhone via single writer thread
+        let pong_ts = pending_pong_ts.swap(u64::MAX, Ordering::Relaxed);
+        if pong_ts != u64::MAX {
+            if send_packet(stream, PacketType::Pong, 0, pong_ts, &[]).is_err() {
+                break;
             }
         }
 
-        // Send periodic ping every 1.5s to measure USB RTT
-        if last_ping_sent.elapsed() > Duration::from_millis(1500) {
+        if keyframe_requested.swap(false, Ordering::Relaxed) {
+            encoder.force_keyframe();
+        }
+
+        // Send periodic ping every 2s to measure USB RTT and keep connection warm
+        if last_ping_sent.elapsed() > Duration::from_secs(2) {
             last_ping_sent = Instant::now();
             let ts = start_instant.elapsed().as_micros() as u64;
             if send_packet(stream, PacketType::Ping, 0, ts, &[]).is_err() {
-                return;
+                break;
             }
         }
 
@@ -426,14 +453,10 @@ fn run_streaming_session(
             }
         }
 
-        // 2. Capture frame via DXGI Desktop Duplication
+        // Capture frame via DXGI Desktop Duplication
         let timeout_ms = if config.read().dynamic_fps { 12 } else { 4 };
         match capturer.capture_frame(timeout_ms) {
-            Ok(CaptureResult::Frame {
-                bgra,
-                stride,
-                ..
-            }) => {
+            Ok(CaptureResult::Frame { bgra, stride, .. }) => {
                 last_frame_time = Instant::now();
                 if let Ok(encoded_pkts) = encoder.encode_bgra(&bgra, stride) {
                     let ts_us = start_instant.elapsed().as_micros() as u64;
@@ -442,6 +465,10 @@ fn run_streaming_session(
                         if send_packet(stream, PacketType::VideoFrame, flags, ts_us, &pkt.data)
                             .is_err()
                         {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            if let Some(h) = reader_handle {
+                                let _ = h.join();
+                            }
                             return;
                         }
                         frames_in_window += 1;
@@ -453,13 +480,12 @@ fn run_streaming_session(
                 // Static screen: dynamic FPS stays cool with 0 traffic
             }
             Ok(CaptureResult::AccessLost) => {
-                // Display mode changed -> re-enter loop cleanly
                 break;
             }
             Err(_) => break,
         }
 
-        // 3. Update live telemetry every 500ms
+        // Update live telemetry every 500ms
         let win_secs = stat_window.elapsed().as_secs_f32();
         if win_secs >= 0.5 {
             let fps = frames_in_window as f32 / win_secs;
@@ -473,5 +499,10 @@ fn run_streaming_session(
             bytes_in_window = 0;
             stat_window = Instant::now();
         }
+    }
+
+    let _ = stream.shutdown(Shutdown::Both);
+    if let Some(h) = reader_handle {
+        let _ = h.join();
     }
 }

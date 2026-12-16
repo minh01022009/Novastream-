@@ -132,9 +132,11 @@ pub fn bind_usb_listener(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
 }
 
 pub fn configure_low_latency_stream(stream: &TcpStream) -> io::Result<()> {
+    // Crucial on Windows: accepted sockets inherit nonblocking=true from the listener!
+    stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
-    stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(None)?;
     Ok(())
 }
 
@@ -158,18 +160,10 @@ pub fn send_packet(
     Ok(())
 }
 
-pub fn try_read_packet(stream: &mut TcpStream) -> io::Result<Option<(PacketHeader, Vec<u8>)>> {
+/// Blocking packet reader intended to run on a dedicated reader thread (never corrupts framing).
+pub fn read_packet_blocking(stream: &mut TcpStream) -> io::Result<(PacketHeader, Vec<u8>)> {
     let mut hdr_buf = [0u8; HEADER_SIZE];
-    match stream.read_exact(&mut hdr_buf) {
-        Ok(()) => {}
-        Err(e)
-            if e.kind() == io::ErrorKind::WouldBlock
-                || e.kind() == io::ErrorKind::TimedOut =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    }
+    stream.read_exact(&mut hdr_buf)?;
 
     let header = match PacketHeader::decode(&hdr_buf) {
         Some(h) => h,
@@ -190,10 +184,8 @@ pub fn try_read_packet(stream: &mut TcpStream) -> io::Result<Option<(PacketHeade
 
     let mut payload = vec![0u8; header.payload_len as usize];
     if !payload.is_empty() {
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         stream.read_exact(&mut payload)?;
-        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
     }
 
-    Ok(Some((header, payload)))
+    Ok((header, payload))
 }
