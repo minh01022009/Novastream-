@@ -9,7 +9,10 @@ use parking_lot::RwLock;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
 use crate::audio::{spawn_wasapi_loopback, AudioChunk};
-use crate::capture::{enumerate_displays, CaptureResult, DisplayInfo, DisplayRect, DxgiCapturer};
+use crate::capture::{
+    apply_windows_display_mode, snapshot_displays, CaptureResult, DisplayInfo, DisplayRect,
+    DisplayTopology, DxgiCapturer, WindowsDisplayMode,
+};
 use crate::encoder::MfH264Encoder;
 use crate::input::inject_touch_input;
 use crate::protocol::{
@@ -110,6 +113,8 @@ pub struct HostTelemetry {
     pub state: ConnectionState,
     pub usb_adapter: Option<UsbAdapterInfo>,
     pub displays: Vec<DisplayInfo>,
+    pub topology: DisplayTopology,
+    pub active_mode_guess: WindowsDisplayMode,
     pub current_fps: f32,
     pub bitrate_mbps: f32,
     pub rtt_ms: f32,
@@ -123,12 +128,45 @@ impl Default for HostTelemetry {
             state: ConnectionState::NoUsbAdapter,
             usb_adapter: None,
             displays: Vec::new(),
+            topology: DisplayTopology::Single,
+            active_mode_guess: WindowsDisplayMode::PcOnly,
             current_fps: 0.0,
             bitrate_mbps: 0.0,
             rtt_ms: 0.0,
             encoder_label: "Standby".into(),
             status_message: "Plug iPhone USB Tethering".into(),
         }
+    }
+}
+
+fn guess_windows_mode(topology: DisplayTopology, displays: &[DisplayInfo]) -> WindowsDisplayMode {
+    match topology {
+        DisplayTopology::Extend => WindowsDisplayMode::Extend,
+        DisplayTopology::Duplicate => WindowsDisplayMode::Duplicate,
+        DisplayTopology::Single => {
+            if let Some(d) = displays.first() {
+                let lower = d.adapter_name.to_lowercase();
+                // On Optimus laptops: Intel UHD drives built-in laptop panel; RTX 3060/Virtual drives 2nd display
+                if lower.contains("nvidia") || lower.contains("virtual") || lower.contains("indirect")
+                {
+                    WindowsDisplayMode::SecondOnly
+                } else {
+                    WindowsDisplayMode::PcOnly
+                }
+            } else {
+                WindowsDisplayMode::PcOnly
+            }
+        }
+    }
+}
+
+fn pick_best_display_index(topology: DisplayTopology, displays: &[DisplayInfo]) -> usize {
+    match topology {
+        DisplayTopology::Extend => displays
+            .iter()
+            .position(|d| !d.is_primary)
+            .unwrap_or(0),
+        DisplayTopology::Duplicate | DisplayTopology::Single => 0,
     }
 }
 
@@ -142,16 +180,17 @@ pub struct StreamEngine {
 
 impl StreamEngine {
     pub fn new() -> Self {
-        let displays = enumerate_displays();
-        // Prefer secondary (Extend / Virtual) display automatically if present
-        let default_display_idx = displays.iter().position(|d| !d.is_primary).unwrap_or(0);
+        let snap = snapshot_displays();
+        let default_display_idx = pick_best_display_index(snap.topology, &snap.displays);
 
         let mut cfg = HostConfig::default();
         cfg.selected_display_idx = default_display_idx;
 
         let usb = detect_iphone_usb_adapter();
         let mut tel = HostTelemetry::default();
-        tel.displays = displays;
+        tel.topology = snap.topology;
+        tel.active_mode_guess = guess_windows_mode(snap.topology, &snap.displays);
+        tel.displays = snap.displays;
         tel.usb_adapter = usb.clone();
         if let Some(ref a) = usb {
             tel.status_message = format!("USB Ready · {}", a.ip);
@@ -182,18 +221,45 @@ impl StreamEngine {
         self.reconfigure_flag.store(true, Ordering::Relaxed);
     }
 
+    /// Switch Windows display topology (PC Only / Duplicate / Extend / Second Only) in 1 click.
+    pub fn set_display_mode(&self, mode: WindowsDisplayMode) -> Result<(), String> {
+        let res = apply_windows_display_mode(mode);
+        if res.is_ok() {
+            let config = Arc::clone(&self.config);
+            let telemetry = Arc::clone(&self.telemetry);
+            let reconf = Arc::clone(&self.reconfigure_flag);
+            // Give Windows DWM ~350ms to settle new display topology, then auto-select best target & hot-swap
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(380));
+                let snap = snapshot_displays();
+                let best_idx = pick_best_display_index(snap.topology, &snap.displays);
+                config.write().selected_display_idx = best_idx;
+                {
+                    let mut tel = telemetry.write();
+                    tel.topology = snap.topology;
+                    tel.active_mode_guess = mode;
+                    tel.displays = snap.displays;
+                }
+                reconf.store(true, Ordering::Relaxed);
+            });
+        }
+        res
+    }
+
     pub fn refresh_devices(&self) {
-        let displays = enumerate_displays();
+        let snap = snapshot_displays();
         let usb = detect_iphone_usb_adapter();
         {
             let mut cfg = self.config.write();
-            if cfg.selected_display_idx >= displays.len() {
-                cfg.selected_display_idx = 0;
+            if cfg.selected_display_idx >= snap.displays.len() {
+                cfg.selected_display_idx = pick_best_display_index(snap.topology, &snap.displays);
             }
         }
         {
             let mut tel = self.telemetry.write();
-            tel.displays = displays;
+            tel.topology = snap.topology;
+            tel.active_mode_guess = guess_windows_mode(snap.topology, &snap.displays);
+            tel.displays = snap.displays;
             tel.usb_adapter = usb.clone();
             if tel.state != ConnectionState::Streaming {
                 tel.status_message = match usb {
@@ -205,17 +271,23 @@ impl StreamEngine {
         self.reconfigure_flag.store(true, Ordering::Relaxed);
     }
 
-    /// Refresh live displays first (picks up newly enabled Extend Virtual Display immediately), then cycle.
+    /// Refresh live displays first, then cycle between available displays without dropping TCP.
     pub fn cycle_display(&self) {
-        let displays = enumerate_displays();
-        let count = displays.len();
-        self.telemetry.write().displays = displays;
+        let snap = snapshot_displays();
+        let count = snap.displays.len();
+        {
+            let mut tel = self.telemetry.write();
+            tel.topology = snap.topology;
+            tel.active_mode_guess = guess_windows_mode(snap.topology, &snap.displays);
+            tel.displays = snap.displays;
+        }
         if count > 1 {
             let mut cfg = self.config.write();
             cfg.selected_display_idx = (cfg.selected_display_idx + 1) % count;
             self.reconfigure_flag.store(true, Ordering::Relaxed);
         } else if count == 1 {
             self.config.write().selected_display_idx = 0;
+            self.reconfigure_flag.store(true, Ordering::Relaxed);
         }
     }
 
@@ -276,10 +348,11 @@ impl StreamEngine {
                     tel.status_message = format!("{}:{}", usb_adapter.ip, port);
                 }
 
-                // 2. Accept iPhone client over USB TCP while auto-detecting Extend display changes
+                // 2. Accept iPhone client over USB TCP while auto-tracking Win+P display mode changes
                 reconfigure_flag.store(false, Ordering::Relaxed);
                 let mut client: Option<TcpStream> = None;
                 let mut last_poll = Instant::now();
+                let mut last_sig = snapshot_displays().signature;
 
                 while !shutdown_flag.load(Ordering::Relaxed)
                     && streaming_wanted.load(Ordering::Relaxed)
@@ -293,29 +366,22 @@ impl StreamEngine {
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(35));
-                            if last_poll.elapsed() > Duration::from_secs(2) {
+                            if last_poll.elapsed() > Duration::from_millis(900) {
                                 last_poll = Instant::now();
                                 if detect_iphone_usb_adapter().is_none() {
                                     break;
                                 }
-                                let fresh_displays = enumerate_displays();
-                                let prev_count = telemetry.read().displays.len();
-                                let new_count = fresh_displays.len();
-                                if new_count != prev_count {
-                                    // If user just enabled Extend Display, auto-select Display 2!
-                                    if new_count > prev_count {
-                                        if let Some(ext_idx) =
-                                            fresh_displays.iter().position(|d| !d.is_primary)
-                                        {
-                                            config.write().selected_display_idx = ext_idx;
-                                        }
-                                    } else {
-                                        let mut c = config.write();
-                                        if c.selected_display_idx >= new_count {
-                                            c.selected_display_idx = 0;
-                                        }
-                                    }
-                                    telemetry.write().displays = fresh_displays;
+                                let snap = snapshot_displays();
+                                if snap.signature != last_sig && !snap.displays.is_empty() {
+                                    last_sig = snap.signature;
+                                    let best_idx =
+                                        pick_best_display_index(snap.topology, &snap.displays);
+                                    config.write().selected_display_idx = best_idx;
+                                    let mut tel = telemetry.write();
+                                    tel.topology = snap.topology;
+                                    tel.active_mode_guess =
+                                        guess_windows_mode(snap.topology, &snap.displays);
+                                    tel.displays = snap.displays;
                                 }
                             }
                         }
@@ -345,8 +411,8 @@ impl Drop for StreamEngine {
 }
 
 /// Runs an entire persistent TCP session with iPhone.
-/// Switching between Display 1 / Display 2 (Extend) or quality presets hot-swaps capture & encoder
-/// IN-PLACE without ever dropping the USB TCP connection!
+/// Handles ALL 4 Windows display modes (PC Only, Duplicate, Extend, Second Screen Only)
+/// and live Win+P switches seamlessly WITHOUT EVER disconnecting the iPhone!
 fn run_streaming_session(
     stream: &mut TcpStream,
     config: &Arc<RwLock<HostConfig>>,
@@ -355,7 +421,6 @@ fn run_streaming_session(
     reconfigure_flag: &Arc<AtomicBool>,
     shutdown_flag: &Arc<AtomicBool>,
 ) {
-    // Enable 1ms Windows system timer resolution for rock-steady 60/120 FPS pacing
     let _timer_guard = TimerPrecisionGuard::new();
     let start_instant = Instant::now();
 
@@ -370,7 +435,7 @@ fn run_streaming_session(
     }));
     let audio_enabled_atomic = Arc::new(AtomicBool::new(config.read().audio_enabled));
 
-    // 1. Dedicated blocking TCP reader thread (touch input, keyframe requests, ping/pong)
+    // 1. Dedicated blocking TCP reader thread
     let reader_handle = if let Ok(mut read_stream) = stream.try_clone() {
         let alive_c = Arc::clone(&session_alive);
         let kf_c = Arc::clone(&keyframe_requested);
@@ -411,7 +476,7 @@ fn run_streaming_session(
         None
     };
 
-    // 2. WASAPI Loopback Audio capture thread (streams 16-bit Stereo PCM over same USB link)
+    // 2. WASAPI Loopback Audio capture thread
     let (audio_tx, audio_rx) = mpsc::sync_channel::<AudioChunk>(12);
     let audio_handle = if let Some((audio_fmt, handle)) = spawn_wasapi_loopback(
         Arc::clone(&session_alive),
@@ -425,36 +490,94 @@ fn run_streaming_session(
         None
     };
 
-    // Outer hot-swap loop: re-inits capture + encoder on display/preset change WITHOUT disconnecting iPhone!
+    let mut last_known_sig: Vec<(String, i32, i32, u32, u32)> = Vec::new();
+    let mut last_ping_sent = Instant::now();
+
+    // Outer zero-disconnect hot-swap loop: survives Win+P blackouts, resolution shifts, and GPU switches
     'hot_swap: while !shutdown_flag.load(Ordering::Relaxed)
         && streaming_wanted.load(Ordering::Relaxed)
         && session_alive.load(Ordering::Relaxed)
     {
         reconfigure_flag.store(false, Ordering::Relaxed);
 
-        let (display, cfg_snapshot) = {
-            let cfg = config.read().clone();
-            let displays = enumerate_displays();
-            if displays.is_empty() {
-                telemetry.write().status_message = "No active display found".into();
+        // Keep TCP connection alive even during Windows display transition blackouts
+        let pong_ts = pending_pong_ts.swap(u64::MAX, Ordering::Relaxed);
+        if pong_ts != u64::MAX {
+            if send_packet(stream, PacketType::Pong, 0, pong_ts, &[]).is_err() {
                 break 'hot_swap;
             }
-            let idx = cfg.selected_display_idx.min(displays.len() - 1);
-            let disp = displays[idx].clone();
-            telemetry.write().displays = displays;
-            (disp, cfg)
-        };
+        }
+        if last_ping_sent.elapsed() > Duration::from_secs(2) {
+            last_ping_sent = Instant::now();
+            let ts = start_instant.elapsed().as_micros() as u64;
+            if send_packet(stream, PacketType::Ping, 0, ts, &[]).is_err() {
+                break 'hot_swap;
+            }
+        }
 
-        *active_display_rect.write() = display.rect;
+        let snap = snapshot_displays();
+        if snap.displays.is_empty() {
+            // Transient Win+P transition blackout: DO NOT disconnect! Wait smoothly for Windows DWM.
+            telemetry.write().status_message = "Switching display mode...".into();
+            thread::sleep(Duration::from_millis(180));
+            continue 'hot_swap;
+        }
 
-        let mut capturer = match DxgiCapturer::new(&display) {
-            Ok(c) => c,
-            Err(e) => {
-                telemetry.write().status_message = format!("DXGI err: {e}");
-                thread::sleep(Duration::from_millis(250));
+        let topology_changed = !last_known_sig.is_empty() && snap.signature != last_known_sig;
+        last_known_sig = snap.signature.clone();
+
+        // When Windows Win+P topology changes, automatically pick the right screen
+        // (Extend -> Display 2 Ext; Duplicate/Single -> Display 1)
+        if topology_changed {
+            let best_idx = pick_best_display_index(snap.topology, &snap.displays);
+            config.write().selected_display_idx = best_idx;
+        }
+
+        let cfg_snapshot = config.read().clone();
+        let chosen_idx = cfg_snapshot
+            .selected_display_idx
+            .min(snap.displays.len() - 1);
+
+        {
+            let mut tel = telemetry.write();
+            tel.topology = snap.topology;
+            tel.active_mode_guess = guess_windows_mode(snap.topology, &snap.displays);
+            tel.displays = snap.displays.clone();
+        }
+
+        // Try selected display first; if DXGI rejects temporarily during Win+P, try fallback outputs before retrying
+        let mut capturer_opt: Option<(DxgiCapturer, DisplayInfo)> = None;
+        let mut try_indices = vec![chosen_idx];
+        for i in 0..snap.displays.len() {
+            if i != chosen_idx {
+                try_indices.push(i);
+            }
+        }
+        let mut last_dxgi_err = String::new();
+        for idx in try_indices {
+            let candidate = &snap.displays[idx];
+            match DxgiCapturer::new(candidate) {
+                Ok(cap) => {
+                    config.write().selected_display_idx = idx;
+                    capturer_opt = Some((cap, candidate.clone()));
+                    break;
+                }
+                Err(e) => {
+                    last_dxgi_err = e;
+                }
+            }
+        }
+
+        let (mut capturer, display) = match capturer_opt {
+            Some(pair) => pair,
+            None => {
+                telemetry.write().status_message = format!("Display settling ({last_dxgi_err})");
+                thread::sleep(Duration::from_millis(220));
                 continue 'hot_swap;
             }
         };
+
+        *active_display_rect.write() = display.rect;
 
         let target_fps = cfg_snapshot.preset.target_fps();
         let bitrate = cfg_snapshot.preset.bitrate_bps();
@@ -468,12 +591,13 @@ fn run_streaming_session(
         ) {
             Ok(e) => e,
             Err(e) => {
-                telemetry.write().status_message = format!("Encoder err: {e}");
-                break 'hot_swap;
+                telemetry.write().status_message = format!("Encoder settling ({e})");
+                thread::sleep(Duration::from_millis(250));
+                continue 'hot_swap;
             }
         };
 
-        // Inform iPhone of new display resolution / refresh rate and send immediate IDR keyframe
+        // Inform iPhone of new display resolution / refresh rate and force immediate IDR keyframe
         let cfg_payload = encode_stream_config(
             (capturer.width & !1) as u16,
             (capturer.height & !1) as u16,
@@ -490,7 +614,17 @@ fn run_streaming_session(
             tel.encoder_label = encoder.encoder_name.clone();
             tel.status_message = format!(
                 "{} · {}×{}",
-                if display.is_primary { "Primary" } else { "Extend" },
+                match tel.active_mode_guess {
+                    WindowsDisplayMode::Extend =>
+                        if display.is_primary {
+                            "Primary"
+                        } else {
+                            "Extend"
+                        },
+                    WindowsDisplayMode::Duplicate => "Duplicate",
+                    WindowsDisplayMode::SecondOnly => "2nd Only",
+                    WindowsDisplayMode::PcOnly => "PC Only",
+                },
                 capturer.width,
                 capturer.height
             );
@@ -499,23 +633,32 @@ fn run_streaming_session(
         let mut frames_in_window = 0u32;
         let mut bytes_in_window = 0u64;
         let mut stat_window = Instant::now();
-        let mut last_ping_sent = Instant::now();
+        let mut last_topo_check = Instant::now();
         let frame_interval = Duration::from_micros(1_000_000 / target_fps.max(1) as u64);
         let mut next_frame_at = Instant::now();
+        let mut initial_keyframes_left: u8 = 2;
 
         while !shutdown_flag.load(Ordering::Relaxed)
             && streaming_wanted.load(Ordering::Relaxed)
             && session_alive.load(Ordering::Relaxed)
         {
             if reconfigure_flag.load(Ordering::Relaxed) {
-                // Hot-swap display / quality preset seamlessly on the same TCP connection!
                 continue 'hot_swap;
+            }
+
+            // Detect external Win+P display mode changes every 600ms (even if Primary display didn't fire AccessLost!)
+            if last_topo_check.elapsed() > Duration::from_millis(600) {
+                last_topo_check = Instant::now();
+                let current_snap = snapshot_displays();
+                if current_snap.signature != last_known_sig {
+                    continue 'hot_swap;
+                }
             }
 
             // Sync live audio toggle
             audio_enabled_atomic.store(config.read().audio_enabled, Ordering::Relaxed);
 
-            // Drain any queued WASAPI audio chunks first (keeps audio ultra-low-latency)
+            // Drain queued WASAPI audio chunks first for ultra-low-latency audio
             while let Ok(chunk) = audio_rx.try_recv() {
                 let ts_us = start_instant.elapsed().as_micros() as u64;
                 if send_packet(stream, PacketType::AudioFrame, 0, ts_us, &chunk.pcm_i16_le).is_err()
@@ -525,7 +668,7 @@ fn run_streaming_session(
                 bytes_in_window += chunk.pcm_i16_le.len() as u64;
             }
 
-            // Reply to any Ping from iPhone via single writer thread
+            // Reply to any Ping from iPhone
             let pong_ts = pending_pong_ts.swap(u64::MAX, Ordering::Relaxed);
             if pong_ts != u64::MAX {
                 if send_packet(stream, PacketType::Pong, 0, pong_ts, &[]).is_err() {
@@ -535,6 +678,7 @@ fn run_streaming_session(
 
             if keyframe_requested.swap(false, Ordering::Relaxed) {
                 encoder.force_keyframe();
+                initial_keyframes_left = initial_keyframes_left.max(1);
             }
 
             if last_ping_sent.elapsed() > Duration::from_secs(2) {
@@ -545,7 +689,7 @@ fn run_streaming_session(
                 }
             }
 
-            // Precise deadline pacing (1ms OS timer accuracy via timeBeginPeriod(1))
+            // Precise 1ms OS-timer frame pacer
             let now = Instant::now();
             if now < next_frame_at {
                 let wait = next_frame_at - now;
@@ -558,11 +702,22 @@ fn run_streaming_session(
             }
             next_frame_at = (next_frame_at + frame_interval).max(Instant::now());
 
-            // Capture DXGI frame (zero-copy 8MB clone eliminated!)
+            // Capture DXGI frame; use longer timeout on very first frame after mode switch so static Extend wallpaper appears instantly!
             let dynamic_fps = config.read().dynamic_fps;
-            let timeout_ms = if dynamic_fps { 10 } else { 2 };
+            let timeout_ms = if initial_keyframes_left > 0 {
+                60
+            } else if dynamic_fps {
+                10
+            } else {
+                2
+            };
+
             match capturer.capture_frame(timeout_ms) {
                 Ok(CaptureResult::FrameReady { stride }) => {
+                    if initial_keyframes_left > 0 {
+                        encoder.force_keyframe();
+                        initial_keyframes_left -= 1;
+                    }
                     let bgra = capturer.frame_bgra();
                     if let Ok(encoded_pkts) = encoder.encode_bgra(bgra, stride) {
                         let ts_us = start_instant.elapsed().as_micros() as u64;
@@ -579,15 +734,42 @@ fn run_streaming_session(
                     }
                 }
                 Ok(CaptureResult::Timeout) => {
-                    // When dynamic_fps is OFF, resend cached frame only if needed or keep smooth pacing
+                    // If we still owe an initial keyframe on a completely static Extend desktop and have cached pixels, push it!
+                    if initial_keyframes_left > 0 && !capturer.frame_bgra().is_empty() {
+                        encoder.force_keyframe();
+                        initial_keyframes_left -= 1;
+                        let stride = capturer.width * 4;
+                        if let Ok(encoded_pkts) = encoder.encode_bgra(capturer.frame_bgra(), stride)
+                        {
+                            let ts_us = start_instant.elapsed().as_micros() as u64;
+                            for pkt in encoded_pkts {
+                                let flags = if pkt.is_keyframe { FLAG_KEYFRAME } else { 0 };
+                                if send_packet(
+                                    stream,
+                                    PacketType::VideoFrame,
+                                    flags,
+                                    ts_us,
+                                    &pkt.data,
+                                )
+                                .is_err()
+                                {
+                                    break 'hot_swap;
+                                }
+                                frames_in_window += 1;
+                                bytes_in_window += pkt.data.len() as u64;
+                            }
+                        }
+                    }
                 }
                 Ok(CaptureResult::AccessLost) => {
-                    // Display mode changed (e.g. Win+P / resolution change) -> hot-swap cleanly!
-                    thread::sleep(Duration::from_millis(120));
+                    // Drop old DXGI duplication cleanly, let Windows settle, and hot-swap on same TCP link
+                    drop(capturer);
+                    thread::sleep(Duration::from_millis(220));
                     continue 'hot_swap;
                 }
                 Err(_) => {
-                    thread::sleep(Duration::from_millis(120));
+                    drop(capturer);
+                    thread::sleep(Duration::from_millis(220));
                     continue 'hot_swap;
                 }
             }

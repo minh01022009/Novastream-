@@ -146,4 +146,12 @@ impl TrayController {
     pub fn hide_to_tray(&self) {
         hide_window_win32();
     }
+
+    pub fn is_window_visible(&self) -> bool {
+        if let Some(hwnd) = find_novastream_hwnd() {
+            unsafe { IsWindowVisible(hwnd).as_bool() }
+        } else {
+            true
+        }
+    }
 }

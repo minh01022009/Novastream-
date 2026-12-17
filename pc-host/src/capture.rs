@@ -1,4 +1,8 @@
 use windows::core::Interface;
+use windows::Win32::Devices::Display::{
+    SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_EXTERNAL,
+    SDC_TOPOLOGY_INTERNAL,
+};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -14,7 +18,54 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayTopology {
+    /// Only one desktop screen is active (PC Only or Second Screen Only)
+    Single,
+    /// Multiple outputs share the exact same desktop origin (Win+P Duplicate / Clone)
+    Duplicate,
+    /// Multiple independent desktop regions (Win+P Extend)
+    Extend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsDisplayMode {
+    PcOnly,
+    Duplicate,
+    Extend,
+    SecondOnly,
+}
+
+impl WindowsDisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PcOnly => "PC",
+            Self::Duplicate => "Dup",
+            Self::Extend => "Ext",
+            Self::SecondOnly => "2nd",
+        }
+    }
+}
+
+/// Apply Windows Win+P display topology directly via SetDisplayConfig.
+pub fn apply_windows_display_mode(mode: WindowsDisplayMode) -> Result<(), String> {
+    let flag = match mode {
+        WindowsDisplayMode::PcOnly => SDC_TOPOLOGY_INTERNAL,
+        WindowsDisplayMode::Duplicate => SDC_TOPOLOGY_CLONE,
+        WindowsDisplayMode::Extend => SDC_TOPOLOGY_EXTEND,
+        WindowsDisplayMode::SecondOnly => SDC_TOPOLOGY_EXTERNAL,
+    };
+    unsafe {
+        let ret = SetDisplayConfig(None, None, flag | SDC_APPLY);
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(format!("SetDisplayConfig returned {ret}"))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayRect {
     pub left: i32,
     pub top: i32,
@@ -22,17 +73,17 @@ pub struct DisplayRect {
     pub height: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayInfo {
     pub id: usize,
     pub adapter_index: u32,
     pub output_index: u32,
-    #[allow(dead_code)]
     pub name: String,
-    #[allow(dead_code)]
     pub adapter_name: String,
     pub rect: DisplayRect,
     pub is_primary: bool,
+    #[allow(dead_code)]
+    pub is_virtual_hint: bool,
 }
 
 impl DisplayInfo {
@@ -48,13 +99,28 @@ impl DisplayInfo {
     }
 }
 
-/// Enumerate all attached displays across every GPU adapter (Intel UHD + NVIDIA RTX 3060 + Virtual Display).
-pub fn enumerate_displays() -> Vec<DisplayInfo> {
-    let mut list = Vec::new();
+/// Fingerprint of the current active display layout (changes immediately on any Win+P switch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplaySnapshot {
+    pub topology: DisplayTopology,
+    pub displays: Vec<DisplayInfo>,
+    pub signature: Vec<(String, i32, i32, u32, u32)>,
+}
+
+/// Enumerate all attached displays across every GPU adapter, deduplicating Clone/Duplicate outputs
+/// so Duplicate mode always captures the working primary GPU output without black-screen errors.
+pub fn snapshot_displays() -> DisplaySnapshot {
+    let mut raw_list: Vec<DisplayInfo> = Vec::new();
     unsafe {
         let factory: IDXGIFactory1 = match CreateDXGIFactory1() {
             Ok(f) => f,
-            Err(_) => return list,
+            Err(_) => {
+                return DisplaySnapshot {
+                    topology: DisplayTopology::Single,
+                    displays: Vec::new(),
+                    signature: Vec::new(),
+                }
+            }
         };
 
         let mut adapter_idx = 0u32;
@@ -81,12 +147,18 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
                         let width = (r.right - r.left).max(1) as u32;
                         let height = (r.bottom - r.top).max(1) as u32;
                         let is_primary = r.left == 0 && r.top == 0;
-                        let id = list.len();
-                        list.push(DisplayInfo {
-                            id,
+                        let name = utf16_slice_to_string(&desc.DeviceName);
+                        let lower_adapter = adapter_name.to_lowercase();
+                        // On Optimus laptops with Virtual Display Driver, virtual monitor typically attaches to non-Intel or higher DISPLAY number
+                        let is_virtual_hint = lower_adapter.contains("virtual")
+                            || lower_adapter.contains("indirect")
+                            || !is_primary;
+
+                        raw_list.push(DisplayInfo {
+                            id: raw_list.len(),
                             adapter_index: adapter_idx,
                             output_index: output_idx,
-                            name: utf16_slice_to_string(&desc.DeviceName),
+                            name,
                             adapter_name: adapter_name.clone(),
                             rect: DisplayRect {
                                 left: r.left,
@@ -95,6 +167,7 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
                                 height,
                             },
                             is_primary,
+                            is_virtual_hint,
                         });
                     }
                 }
@@ -103,7 +176,58 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
             adapter_idx += 1;
         }
     }
-    list
+
+    // Build exact raw signature BEFORE deduplicating so switching PC Only <-> Duplicate is still detected!
+    let signature: Vec<(String, i32, i32, u32, u32)> = raw_list
+        .iter()
+        .map(|d| {
+            (
+                d.name.clone(),
+                d.rect.left,
+                d.rect.top,
+                d.rect.width,
+                d.rect.height,
+            )
+        })
+        .collect();
+
+    // Detect Duplicate (Clone) mode: >=2 outputs sharing the exact same origin (left, top)
+    let mut unique_rects: Vec<DisplayInfo> = Vec::new();
+    let mut has_clone_overlap = false;
+    for d in raw_list {
+        if let Some(existing) = unique_rects
+            .iter()
+            .find(|e| e.rect.left == d.rect.left && e.rect.top == d.rect.top)
+        {
+            let _ = existing;
+            has_clone_overlap = true;
+        } else {
+            unique_rects.push(d);
+        }
+    }
+
+    // Re-index cleanly 0..N
+    for (i, d) in unique_rects.iter_mut().enumerate() {
+        d.id = i;
+    }
+
+    let topology = if unique_rects.len() >= 2 {
+        DisplayTopology::Extend
+    } else if has_clone_overlap {
+        DisplayTopology::Duplicate
+    } else {
+        DisplayTopology::Single
+    };
+
+    DisplaySnapshot {
+        topology,
+        displays: unique_rects,
+        signature,
+    }
+}
+
+pub fn enumerate_displays() -> Vec<DisplayInfo> {
+    snapshot_displays().displays
 }
 
 fn utf16_slice_to_string(slice: &[u16]) -> String {
@@ -141,7 +265,37 @@ pub struct DxgiCapturer {
     cursor_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     pub width: u32,
     pub height: u32,
+    #[allow(dead_code)]
     pub rect: DisplayRect,
+}
+
+unsafe fn create_staging_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Result<ID3D11Texture2D, String> {
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+
+    let mut staging = None;
+    device
+        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+        .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+    staging.ok_or_else(|| "Missing staging texture".into())
 }
 
 impl DxgiCapturer {
@@ -181,30 +335,21 @@ impl DxgiCapturer {
                 .DuplicateOutput(&device)
                 .map_err(|e| format!("DuplicateOutput failed: {e}"))?;
 
-            let width = display.rect.width;
-            let height = display.rect.height;
-
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
+            // CRITICAL: Use actual GPU duplication ModeDesc dimensions, NOT scaled DesktopCoordinates!
+            // Prevents silent CopyResource black-screen failures when DPI scaling differs (e.g. 125% vs 100%).
+            let dup_desc = duplication.GetDesc();
+            let width = if dup_desc.ModeDesc.Width > 0 {
+                dup_desc.ModeDesc.Width
+            } else {
+                display.rect.width
+            };
+            let height = if dup_desc.ModeDesc.Height > 0 {
+                dup_desc.ModeDesc.Height
+            } else {
+                display.rect.height
             };
 
-            let mut staging = None;
-            device
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
-            let staging = staging.ok_or("Missing staging texture")?;
+            let staging = create_staging_texture(&device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM)?;
 
             Ok(Self {
                 _device: device,
@@ -294,6 +439,13 @@ impl DxgiCapturer {
                     let tex: ID3D11Texture2D = res
                         .cast()
                         .map_err(|e| format!("Cast desktop texture failed: {e}"))?;
+
+                    // Safety: if GPU mode changed size/format mid-stream, trigger clean AccessLost hot-swap
+                    let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut tex_desc);
+                    if tex_desc.Width != self.width || tex_desc.Height != self.height {
+                        return Ok(CaptureResult::AccessLost);
+                    }
 
                     self.context.CopyResource(&self.staging, &tex);
 

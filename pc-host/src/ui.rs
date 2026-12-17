@@ -6,6 +6,7 @@ use eframe::egui::{
     Rounding, Sense, Stroke, Ui, Vec2,
 };
 
+use crate::capture::WindowsDisplayMode;
 use crate::engine::{ConnectionState, QualityPreset, StreamEngine};
 use crate::tray::TrayController;
 
@@ -97,8 +98,17 @@ impl eframe::App for NovastreamApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Smooth 30fps repaint for pulse & toggle animations, ultra-low CPU
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // Near-0% UI CPU when hidden in System Tray; smooth 30fps animations when visible
+        let is_vis = self
+            .tray
+            .as_ref()
+            .map(|t| t.is_window_visible())
+            .unwrap_or(true);
+        ctx.request_repaint_after(if is_vis {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(500)
+        });
 
         if let Some((_, t)) = &self.toast_text {
             if t.elapsed() > Duration::from_secs(2) {
@@ -182,6 +192,15 @@ impl eframe::App for NovastreamApp {
                         .unwrap_or_else(|| "No Display".into());
                     if draw_chevron_row(ui, IconKind::Display, &disp_label).clicked() {
                         self.engine.cycle_display();
+                    }
+
+                    // 4b. 1-Click Windows Display Mode Switcher: PC | Dup | Ext | 2nd
+                    ui.add_space(2.0);
+                    if let Some(new_mode) = draw_display_mode_bar(ui, tel.active_mode_guess) {
+                        match self.engine.set_display_mode(new_mode) {
+                            Ok(()) => self.show_toast(format!("Mode: {}", new_mode.label())),
+                            Err(e) => self.show_toast(format!("Mode err: {e}")),
+                        }
                     }
 
                     // 5. Segmented Control: Eco | Balanced | Ultra
@@ -636,6 +655,70 @@ fn draw_segmented_presets(ui: &mut Ui, current: &mut QualityPreset) -> bool {
     }
 
     changed
+}
+
+fn draw_display_mode_bar(ui: &mut Ui, current: WindowsDisplayMode) -> Option<WindowsDisplayMode> {
+    let mut chosen = None;
+    let total_w = ui.available_width();
+    let tray_h = 34.0;
+    let (tray_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, tray_h), Sense::hover());
+
+    ui.painter()
+        .rect_filled(tray_rect, Rounding::same(11.0), GLASS_TRAY_BG);
+
+    let modes = [
+        (WindowsDisplayMode::PcOnly, "PC Only", "PC screen only"),
+        (WindowsDisplayMode::Duplicate, "Duplicate", "Duplicate displays"),
+        (WindowsDisplayMode::Extend, "Extend", "Extend displays (2nd monitor)"),
+        (WindowsDisplayMode::SecondOnly, "2nd Only", "Second screen only (iPhone only)"),
+    ];
+    let pad = 3.0;
+    let seg_w = (total_w - pad * 2.0) / 4.0;
+
+    for (idx, (mode, label, tip)) in modes.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(
+                tray_rect.left() + pad + idx as f32 * seg_w,
+                tray_rect.top() + pad,
+            ),
+            Vec2::new(seg_w, tray_h - pad * 2.0),
+        );
+        let resp = ui
+            .interact(seg_rect, ui.id().with(("dmode", idx)), Sense::click())
+            .on_hover_text(*tip);
+        let is_selected = current == *mode;
+
+        if is_selected {
+            ui.painter()
+                .rect_filled(seg_rect, Rounding::same(8.5), GLASS_SEG_ACTIVE);
+            ui.painter()
+                .rect_stroke(seg_rect, Rounding::same(8.5), Stroke::new(0.8_f32, SUBTLE_RIM));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(
+                seg_rect,
+                Rounding::same(8.5),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 100),
+            );
+        }
+
+        ui.painter().text(
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(11.5),
+            if is_selected {
+                INK_PRIMARY
+            } else {
+                INK_SECONDARY
+            },
+        );
+
+        if resp.clicked() && !is_selected {
+            chosen = Some(*mode);
+        }
+    }
+
+    chosen
 }
 
 fn draw_footer_icon_btn(ui: &mut Ui, size: Vec2, icon: IconKind, tooltip: &str) -> Response {

@@ -11,13 +11,21 @@ mod ui;
 mod usb_net;
 
 use eframe::egui;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
 fn main() -> eframe::Result<()> {
+    // Ensure exact physical pixel coordinates across mixed-DPI displays (e.g. 125% laptop + 100% virtual)
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Novastream")
-        .with_inner_size([326.0, 512.0])
-        .with_min_inner_size([326.0, 512.0])
-        .with_max_inner_size([326.0, 512.0])
+        .with_inner_size([326.0, 554.0])
+        .with_min_inner_size([326.0, 554.0])
+        .with_max_inner_size([326.0, 554.0])
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
